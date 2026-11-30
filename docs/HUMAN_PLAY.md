@@ -4,6 +4,13 @@
 S4_A_s1's latest model, `model_610352.pt`, 10.0B steps). `play/play_site.sbatch` runs it on a Torch CPU node.
 Tests: `tests/builder/test_play_site.py`.
 
+**Choosing the model without changing the link:** `$DATA_DIR/human_play/site_model.json` = `{"checkpoint": PATH,
+"label": optional}` replaces `--checkpoint` at every server start, so `play/play_restart.sh` swaps the model and
+queued renewal jobs keep it (a missing or unreadable file falls back to `--checkpoint`). Every match record names its
+opponent (`opponent.checkpoint`, `opponent.sha256`), and the leaderboard pools all of them. Since 2026-11-27 the
+hosted site plays a fine-tune of the released model: 1B more steps of self-play in which a match that ends with
+equal crowns is worth -0.1 to the learner. Its weights are not in this repo.
+
 ## Running it
 
 | Where | Command | Then |
@@ -65,14 +72,22 @@ A quick tunnel's address changes at every site job, and a job lasts at most 2 da
 
 ## What a player sees
 
-- **Anti-stall rule (since 2026-11-17, the owner's request for "a simple fix RIGHT NOW").** The released model can
-  sit and wait when the opponent goes quiet (see the passive-opponent diagnosis, runs/diag/passive_probe_20261116/).
-  On the site, once the model has been on full elixir (10) for 5 s (`ANTI_STALL_S`, `--anti-stall`, 0 = off; the
-  owner chose 5 s over 2 s), its "wait" action is masked out for that decision. It then plays the card and spot its
-  own policy prefers among plays, sampled as always. The lobby label says so, each forced play is marked
-  `"forced": true` in the match events, and the record's `opponent` block holds `anti_stall_s` and
-  `forced_plays`. Replays are unaffected (they replay the recorded plays). Hint and Autopilot do not use the rule.
-  Test: runs/diag/anti_stall_20261117/.
+- **Look (since 2026-11-29).** Light by default, with a *Dark mode* button in the lobby header (kept per browser in
+  `localStorage` `pr_theme`, read before the first paint). Square corners throughout, with diamond-shaped accents
+  (logo, card costs, section marks, numbered steps, connection light). Colours are CSS variables (`--me` blue,
+  `--foe` red, `--elixir` purple, `--gold` for the selected deck), so both themes share one stylesheet. The arena
+  drawing is unchanged.
+- **Anti-stall rule (30 s without a play, since 2026-11-29).** The model can sit and wait when the opponent goes
+  quiet (see the passive-opponent diagnosis, runs/diag/passive_probe_20261116/). At a decision beat, if the model has
+  not made a play for `ANTI_STALL_S` = 30 s (the match start counts as a play; `--anti-stall`, 0 = off) and its elixir
+  is full, its "wait" action is masked out for that decision. It then plays the card and spot its own policy prefers
+  among plays, sampled as always. 30 s is longer than the 28 s a 0 -> 10 refill takes at 1x, so the rule only fires
+  on full elixir and never makes the model spend while it saves up. The page does not show it: no lobby label, and
+  the live frames drop the events' `"forced"` flag; the saved record keeps `"forced": true` per forced play and
+  `anti_stall_s` / `forced_plays` in its `opponent` block. Replays are unaffected (they replay the recorded plays).
+  Hint and Autopilot do not use the rule. Test: `test_anti_stall_after_30_s_without_a_play`.
+  History: from 2026-11-17 to 11-28 the rule was 5 s on full elixir and the lobby label said so
+  (runs/diag/anti_stall_20261117/); it was off from 11-28 to 11-29.
 - **Welcome window (since 2026-11-17, the owner's request).** A first-time visitor who is not signed in gets a
   two-step window. Step 1 is how to play: how to win, how to play a card, elixir, keys, pinching out on a phone, and
   Hint. Step 2 is the name and PIN, with two tabs:
@@ -215,6 +230,10 @@ A quick tunnel's address changes at every site job, and a job lasts at most 2 da
 - **Replays.** "Watch" re-simulates a match from its record (the engine is deterministic). The page shows "✓
   verified" when the final state hash matches, offers seek and speed, and can save the replay as a WebM video,
   recorded in the browser.
+- **Draws (since 2026-11-28).** Equal crowns at the end is a draw on the site, even when the engine's
+  end-of-overtime tower-HP tiebreak picked a winner. The engine is unchanged: the site's `result` (end-of-match
+  window, leaderboard, history, replays) comes from `crown_result()`, and each record also keeps the engine's own
+  result as `engine_result`. Older records are read the same way, in memory only.
 - **Leaderboard.** It ranks players by score against the policy, (wins + ½ draws) per match, over **ranked**
   matches only: finished, 1× speed throughout, advisor never on. Player ids are never shown (they work as the login).
 - **Games against language models** (added 2026-11-14). A lobby panel shows the 100 games four Claude models

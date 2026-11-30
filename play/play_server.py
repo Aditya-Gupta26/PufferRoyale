@@ -52,6 +52,16 @@ without it get 403.
 Owner maintenance (applied once when the server starts, then renamed to admin.done.<time>.json and logged in
 merge_log.jsonl): <data-dir>/admin.json = {"drop": [names], "reset_pin": [names]}. "drop" removes a player and
 moves its match records to <data-dir>/removed/; "reset_pin" clears a PIN (the player gets a new one, shown once).
+
+Production model (2026-11-27): <data-dir>/site_model.json = {"checkpoint": PATH, "label": optional} replaces
+--checkpoint (and --label) at every server start, so play/play_restart.sh swaps the opponent without changing the
+link, and queued renewal jobs (which run the current code) keep it. Unreadable or missing file: --checkpoint is
+used. Every match record names its opponent's checkpoint and sha256.
+
+Draws (owner's rule, 2026-11-28): equal crowns at the end is a DRAW on the site, whatever the engine's
+end-of-overtime tower-HP tiebreak decided. The engine is unchanged; the site's "result" (the end-of-match window,
+the leaderboard, history, replays) is crown_result(), and records keep the engine's own result as "engine_result".
+Old records are read the same way (in memory only: their files are not rewritten).
 """
 import argparse
 import base64
@@ -86,9 +96,12 @@ MAX_TICKS = 6000
 BOARD_W, BOARD_H = 18, 32      # tiles; 1 tile = 1000 engine units
 ELIXIR_UNIT = 2800
 ELIXIR_FULL = 10 * ELIXIR_UNIT
-ANTI_STALL_S = 5.0             # 2026-11-17 owner's request ("a simple fix RIGHT NOW"; 5 s, not 2: "2 is too less"): once
-                               # the model has sat on full elixir this long, "wait" is masked out and it plays its own
-                               # most-wanted card and spot (sampled as always). 0 = off (--anti-stall).
+ANTI_STALL_S = 30.0            # since 2026-11-29 (owner: re-add it, longer than a 0 -> 10 elixir refill, not shown on
+                               # the page): once the model has gone this long without a play and its elixir is full,
+                               # "wait" is masked out and it plays its own most-wanted card and spot. 30 s > 28 s, the
+                               # refill at 1x (28000 units / 50 per tick / 20 ticks per s), so the rule never makes it
+                               # spend while it saves up. History: 5 s on full elixir 2026-11-17 .. 11-28 (shown in the
+                               # lobby label), off 11-28 .. 11-29. --anti-stall S sets it (0 = off).
 MAX_QUEUED = 3                 # a player's plays waiting to go in (one per tick)
 SPEEDS = (0.25, 0.5, 0.75, 1.0)
 REPLAY_SPEEDS = (0.5, 1.0, 2.0, 4.0)
@@ -284,6 +297,26 @@ def public_summary(s, name):
     return out
 
 
+def crown_result(result, crowns):
+    """The site's result for the player (module docstring, "Draws"): the engine's result (1 / 0 / -1, None while the
+    match runs or when it was left), except that equal crowns are a draw (0) even when the end-of-overtime tower-HP
+    tiebreak decided the engine's result."""
+    if result is None:
+        return None
+    if crowns is not None and len(crowns) == 2 and int(crowns[0]) == int(crowns[1]):
+        return 0
+    return result
+
+
+def site_summary(s):
+    """A match summary with the site's result: "engine_result" keeps the engine's own (set once), "result" follows
+    crown_result(). Idempotent, so old records (read at start) and new ones (saved) go through the same rule."""
+    if "engine_result" not in s:
+        s["engine_result"] = s.get("result")
+    s["result"] = crown_result(s["engine_result"], s.get("crowns"))
+    return s
+
+
 def atomic_json(path, obj):
     tmp = f"{path}.tmp{threading.get_ident()}"
     with open(tmp, "w") as f:
@@ -336,7 +369,7 @@ class Store:
         self.index = []
         for f in sorted(glob.glob(os.path.join(self.mdir, "*.json"))):
             try:
-                self.index.append(json.load(open(f))["summary"])
+                self.index.append(site_summary(json.load(open(f))["summary"]))   # in memory: files untouched
             except (ValueError, KeyError, OSError):
                 continue
         u = os.path.join(root, "claude_usage.json")
@@ -565,6 +598,7 @@ class Store:
             return public_profile(self.players[pid])
 
     def save_match(self, rec):
+        site_summary(rec["summary"])                             # equal crowns = draw (module docstring, "Draws")
         path = os.path.join(self.mdir, rec["summary"]["id"] + ".json")
         atomic_json(path, rec)
         with self.lock:
@@ -685,13 +719,15 @@ class Board:
         tick = int(st["tick"])
         return {
             "kind": self.kind, "seat": self.ht, "tick": tick, "over": bool(st["over"]),
-            "result": st["result"][ht] if st["over"] else None, "end_reason": st["end_reason"],
+            "result": crown_result(st["result"][ht] if st["over"] else None, [st["crowns"][ht], st["crowns"][mt]]),
+            "engine_result": st["result"][ht] if st["over"] else None, "end_reason": st["end_reason"],
             "overtime": bool(st["overtime"]), "elixir_rate": st["elixir_rate"],
             "elixir": st["elixir"][ht] / ELIXIR_UNIT, "hand": [int(c) for c in st["hand"][ht]],
             "next": int(st["queue"][ht][0]), "crowns": [st["crowns"][ht], st["crowns"][mt]],
             "towers": towers, "ents": ents, "projs": projs, "effs": effs,
             "lockout": max(0, int(st["lockout_ticks"]) - tick),
-            "events": [e for e in self.events[-8:] if e["tick"] >= tick - 100],   # recent plays only (frames go out
+            "events": [{k: v for k, v in e.items() if k != "forced"}            # recent plays only (frames go out
+                       for e in self.events[-8:] if e["tick"] >= tick - 100],    # every tick; the rule stays off the page)
             "model_seen": self.model_seen,                                       # every tick: keep them small)
             "model_last": [int(c) for c in st["last_played"][mt] if c >= 0],
         }
@@ -761,7 +797,7 @@ class LiveMatch(Board):
         self.player.gen = torch.Generator().manual_seed((self.seed * 2 + self.mt) & ((1 << 62) - 1))
         self.player.state = {"lstm_h": None, "lstm_c": None}
         self.stall_ticks = int(round(server.anti_stall * TICKS_PER_SECOND))   # 0 = the rule is off
-        self.full_since = None          # tick since which the model's elixir has been full
+        self.last_play = 0              # tick of the model's last applied play (the match start counts as one)
         self.forced_plays = 0           # plays the anti-stall rule made
         self.speed = float(params["speed"])
         self.min_speed = self.speed
@@ -808,11 +844,8 @@ class LiveMatch(Board):
         if beat:
             st = g.state()
             t0 = time.perf_counter()
-            if int(st["elixir"][self.mt]) < ELIXIR_FULL:
-                self.full_since = None
-            elif self.full_since is None:
-                self.full_since = t
-            force = self.stall_ticks > 0 and self.full_since is not None and t - self.full_since >= self.stall_ticks
+            force = (self.stall_ticks > 0 and int(st["elixir"][self.mt]) >= ELIXIR_FULL
+                     and t - self.last_play >= self.stall_ticks)
             with INFER:
                 a = model_action(self.player, g.obs(self.mt), force)
             a = self.player.fine(g, self.mt, a)
@@ -827,6 +860,7 @@ class LiveMatch(Board):
                 if err == pr.PlayError.OK:
                     self.plays.append([t, self.mt, slot, tx, ty, card])
                     self.forced_plays += int(force)
+                    self.last_play = t
         if self.queue:
             st = st or g.state()                         # the policy's play does not touch the player's hand
             q = self.queue.pop(0)
@@ -1034,7 +1068,7 @@ class LiveMatch(Board):
             "decks": dict(self.deck_labels), "claude_used": bool(self.comments or self.winprob),
         }
         return {
-            "summary": summary,
+            "summary": site_summary(summary),
             "opponent": {"checkpoint": os.path.abspath(srv.args.checkpoint), "sha256": srv.checkpoint_sha,
                          "label": srv.label, "greedy": bool(srv.args.greedy),
                          "anti_stall_s": srv.anti_stall, "forced_plays": self.forced_plays},
@@ -1316,8 +1350,6 @@ class Server:
         else:
             self.player, self.checkpoint_sha, self.label = player, "0" * 64, args.label or "test policy"
         self.anti_stall = max(0.0, float(getattr(args, "anti_stall", ANTI_STALL_S) or 0.0))
-        if self.anti_stall > 0:
-            self.label += f" · must play after {self.anti_stall:g} s on full elixir"
         self.store = Store(args.data_dir, pins=bool(getattr(args, "pins", False)))
         self.llm_games = LLMGames(LLM_GAMES_FILE, getattr(args, "llm_replays", None))
         self.claude_on = bool(args.claude_relay_dir)
@@ -1959,6 +1991,25 @@ def read_secret(path, what):
     return v
 
 
+def apply_site_model(args):
+    """<data-dir>/site_model.json (see the module docstring): the production opponent, in place of --checkpoint."""
+    p = os.path.join(args.data_dir, "site_model.json")
+    if not os.path.isfile(p):
+        return
+    try:
+        sm = json.load(open(p))
+        ck = sm["checkpoint"]
+        if not (isinstance(ck, str) and os.path.isfile(ck)):
+            raise ValueError(f"checkpoint {ck!r} is not a file")
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        print(f"[play] site_model.json unusable ({e}): keeping --checkpoint {args.checkpoint}", flush=True)
+        return
+    print(f"[play] site_model.json: opponent {ck} (instead of --checkpoint {args.checkpoint})", flush=True)
+    args.checkpoint = ck
+    if sm.get("label"):
+        args.label = str(sm["label"])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=DEFAULT_MODEL,
@@ -1986,12 +2037,13 @@ def main():
     ap.add_argument("--pins", action="store_true",
                     help="name + 4-digit PIN login (2026-11-09 to 2026-11-17); default: the name alone is the login")
     ap.add_argument("--anti-stall", type=float, default=ANTI_STALL_S,
-                    help="seconds the model may sit on full elixir before it must play (0 = off)")
+                    help="seconds without a play after which the model, on full elixir, must play (0 = off)")
     ap.add_argument("--threads", type=int, default=2, help="torch CPU threads (torch's default is far slower here)")
     args = ap.parse_args()
     if args.llm_replays is None:
         guess = os.path.join(os.path.dirname(os.path.abspath(args.data_dir)), "claude_games", "S4_A_s1_10B")
         args.llm_replays = guess if os.path.isdir(guess) else None
+    apply_site_model(args)
 
     token = read_secret(args.token_file, "site token") if args.token_file else secrets.token_urlsafe(16)
     owner_key = read_secret(args.owner_key_file, "owner key") if args.owner_key_file else None

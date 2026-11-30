@@ -862,3 +862,49 @@ def test_play_link_against_a_fake_github(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         pl.read_token()                                                     # two keys: refuse, do not guess
     assert pl.pages_url("Aditya-Gupta26/pr-play") == "https://aditya-gupta26.github.io/pr-play/"
+
+
+def test_equal_crowns_is_a_draw(tmp_path):
+    """Owner's rule (2026-11-28): equal crowns at the end = a draw on the site, whatever the engine's tower-HP
+    tiebreak decided; records keep the engine's result as engine_result; old files are read the same way, untouched."""
+    assert ph.crown_result(1, [1, 1]) == 0 and ph.crown_result(-1, [0, 0]) == 0 and ph.crown_result(0, [2, 2]) == 0
+    assert ph.crown_result(1, [2, 1]) == 1 and ph.crown_result(-1, [0, 3]) == -1 and ph.crown_result(None, [1, 1]) is None
+    (tmp_path / "matches").mkdir()
+    old = {"summary": {"id": "20261120_120000_abcdef", "player_id": "aaaaaaaaaaaa", "name": "Ann", "result": 1,
+                       "crowns": [1, 1], "ranked": True, "decks": {}, "abandoned": False, "end_reason": "TIEBREAK"}}
+    f = tmp_path / "matches" / "20261120_120000_abcdef.json"
+    f.write_text(json.dumps(old))
+    st = ph.Store(str(tmp_path))
+    assert st.index[0]["result"] == 0 and st.index[0]["engine_result"] == 1
+    assert json.loads(f.read_text()) == old                                       # the old file is not rewritten
+    st.save_match({"summary": {"id": "20261128_120000_abcdef", "player_id": "aaaaaaaaaaaa", "name": "Ann",
+                               "result": -1, "crowns": [0, 0], "ranked": True, "decks": {}, "abandoned": False}})
+    new = json.loads((tmp_path / "matches" / "20261128_120000_abcdef.json").read_text())["summary"]
+    assert new["result"] == 0 and new["engine_result"] == -1
+    assert st.leaderboard()["totals"] == {"n": 2, "w": 0, "d": 2, "l": 0}
+
+
+def test_anti_stall_after_30_s_without_a_play(tmp_path, policy_player, monkeypatch):
+    """Owner's rule (2026-11-29): the model must play once it has gone 30 s without a play and sits on full elixir
+    (30 s is longer than a 0 -> 10 elixir refill at 1x, 28 s). Nothing about it reaches the page."""
+    assert ph.ANTI_STALL_S == 30.0
+    assert ph.ELIXIR_FULL / 50 / ph.TICKS_PER_SECOND == 28.0 < ph.ANTI_STALL_S     # 1x regen = 50 units per tick
+    real = ph.model_action
+    asked = []
+
+    def waits_unless_forced(player, obs_row, force_play=False):                    # a model that never plays by itself
+        asked.append(force_play)
+        return real(player, obs_row, True) if force_play else 0
+    monkeypatch.setattr(ph, "model_action", waits_unless_forced)
+    srv = make_server(tmp_path, policy_player)
+    assert "must play" not in srv.label and "stall" not in srv.label.lower()
+    m = live(srv)
+    run_to(m, 601)
+    model = [e for e in m.events if e["who"] == "model"]
+    assert [e["tick"] for e in model] == [600] and model[0]["forced"] and model[0]["result"] == "OK"
+    assert asked.index(True) == 60 and m.forced_plays == 1 and m.last_play == 600    # beat 60 = tick 600 = 30 s
+    view = json.loads(m.frame)
+    assert view["events"] and "forced" not in json.dumps(view)                      # not on the page
+    run_to(m, 1201)                                                                 # the 30 s clock restarts at a play
+    assert [e["tick"] for e in m.events if e["who"] == "model"] == [600, 1200] and m.forced_plays == 2
+    assert m.record()["opponent"]["anti_stall_s"] == 30.0                           # kept in the owner's record

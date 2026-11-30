@@ -51,8 +51,7 @@ in the last minute of overtime.
 
 **Who you are up against.** The agent makes a decision every 0.5 s, using only what a player could see: it never
 sees your hand or your elixir, and you never see its. So far humans have won **4 of 22 ranked matches** against
-it ([details](#humans)). On the site, the agent has to play a card once it has sat on full elixir for 5 seconds
-(see [Limitations](#limitations)).
+it ([details](#humans)).
 
 The page has a few extras. *Hint* marks the card and tile the agent itself would play in your place, and
 *Autopilot* lets it play for you (any card you play still goes first). A match with either one switched on is not
@@ -66,7 +65,7 @@ is restarting, just wait: it keeps retrying by itself.
 
 | Lobby | On a phone |
 |---|---|
-| <img src="docs/images/play_lobby.png" alt="The lobby: name and PIN, decks and the leaderboard" width="480"> | <img src="docs/images/play_phone.png" alt="A match on a phone" width="220"> |
+| <img src="docs/images/play_lobby.png" alt="The lobby: name, match settings and preset decks" width="480"> | <img src="docs/images/play_phone.png" alt="A match on a phone" width="220"> |
 
 ### On your own computer
 
@@ -469,10 +468,12 @@ GPU-hours are in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 - **The scripted heuristic bot** was used while tuning hyperparameters, so it is not a fully unseen benchmark.
 - **The agent can go passive.** It never trained against an opponent that stops playing, and against one it often
   sits on full elixir. In 14 test games against an opponent that never plays, it won 11, drew 3 at 0 to 0 and
-  wasted about 50 elixir per game. Since 17 November 2026 the play site removes the agent's wait option after
-  5 seconds on full elixir, so it plays the card it already preferred. With that rule it won all 14 games by
-  destroying the King tower and wasted about 1.5 elixir per game, and in 14 games against the agent without the
-  rule it won 6, drew 5 and lost 3. The rule is a patch on the site; the model itself is unchanged.
+  wasted about 50 elixir per game. The play site therefore removes the agent's wait option once it has gone
+  30 seconds without a play and its elixir is full, so it plays the card it already preferred (30 seconds is longer
+  than the 28 seconds a full refill takes, so the rule never makes it spend while it saves up). An earlier version
+  of the rule (17 to 28 November 2026: 5 seconds on full elixir) won all 14 of those games by destroying the King
+  tower and wasted about 1.5 elixir per game, and in 14 games against the agent without the rule it won 6, drew 5
+  and lost 3. The rule is a patch on the site; the model itself is unchanged.
 
 ---
 
